@@ -1,3 +1,4 @@
+import { suggestContacts } from '../lib/contactSuggestions';
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../lib/auth';
@@ -77,8 +78,8 @@ export function Contacts() {
           )}
         </section>
         <section className="detail-pane">
-          {selectedId === 'new' ? <ContactForm onDone={saved} onCancel={() => open(null)} />
-            : selected && editing ? <ContactForm contact={selected} onDone={saved} onCancel={() => open(selected.id)} />
+          {selectedId === 'new' ? <ContactForm key="new" existing={contacts.error ? null : contacts.data} onDone={saved} onCancel={() => open(null)} />
+            : selected && editing ? <ContactForm key={selected.id} contact={selected} onDone={saved} onCancel={() => open(selected.id)} />
             : selected ? <ContactDetail key={`${selected.id}:${rechecks}`} contact={selected} onEdit={() => open(selected.id, true)} onDeleted={() => { void contacts.reload(); open(null); }} onBack={() => open(null)} onChanged={() => void contacts.reload()} />
             : <div className="card empty"><strong>Select a contact</strong>Or add a new one to start tracking a relationship.</div>}
         </section>
@@ -87,7 +88,47 @@ export function Contacts() {
   );
 }
 
-function ContactForm({ contact, onDone, onCancel }: { contact?: Contact; onDone: (id: string, name: string, newEmails: string[]) => void; onCancel: () => void }) {
+function ImportSuggestions({ userId, email, contacts, choose }: {
+  userId: string;
+  email?: string;
+  contacts: Contact[];
+  choose: (name: string, email: string) => void;
+}) {
+  const sb = requireSupabase();
+  const [limit, setLimit] = useState(3);
+  const events = useQuery<Parameters<typeof suggestContacts>[0]>(() => sb.from('calendar_events')
+    .select('attendees').eq('owner_id', userId)
+    .gte('starts_at', new Date(Date.now() - 30 * 86400000).toISOString())
+    .lte('starts_at', new Date().toISOString()).order('starts_at', { ascending: false }).limit(250), [userId]);
+  const accounts = useQuery<{ account_email: string | null }[]>(() => sb.from('integration_connections')
+    .select('account_email').eq('user_id', userId), [userId]);
+
+  if (events.error || accounts.error) return <p className="small muted">Calendar suggestions unavailable. You can still enter a contact below.</p>;
+  if (!events.data || !accounts.data) return <p className="small muted" role="status">Checking recent calendar invites…</p>;
+  const suggestions = suggestContacts(events.data, [
+    email, ...accounts.data.map(a => a.account_email),
+    ...contacts.flatMap(c => (c.contact_identities ?? []).filter(i => i.kind === 'email').map(i => i.value)),
+  ]);
+  if (!suggestions.length) return null;
+  return (
+    <section aria-label="Suggested contacts">
+      <strong>Suggested from your calendar</strong>
+      <p className="small muted">Choose someone from the last 30 days to review their details before saving.</p>
+      {suggestions.slice(0, limit).map(person => (
+        <button type="button" className="list-row" key={person.email} onClick={() => choose(person.name, person.email)}>
+          <span className="grow" style={{ overflowWrap: 'anywhere' }}>
+            {person.name && <span className="title">{person.name}</span>}
+            <span className="small muted">{person.email} · {person.count} {person.count === 1 ? 'invite' : 'invites'}</span>
+          </span>
+          <span className="pill blue">Review</span>
+        </button>
+      ))}
+      {suggestions.length > limit && <button type="button" className="btn sm" onClick={() => setLimit(n => n + 5)}>Show more</button>}
+    </section>
+  );
+}
+
+function ContactForm({ contact, existing, onDone, onCancel }: { existing?: Contact[] | null; contact?: Contact; onDone: (id: string, name: string, newEmails: string[]) => void; onCancel: () => void }) {
   const sb = requireSupabase();
   const { user } = useAuth();
   const workspaces = useWorkspaces(user?.id, sb);
@@ -149,6 +190,10 @@ function ContactForm({ contact, onDone, onCancel }: { contact?: Contact; onDone:
   return (
     <form className="card" onSubmit={save}>
       <div className="card-head"><h2><Icon name="users" /> {contact ? 'Edit contact' : 'New contact'}</h2></div>
+      {!contact && user && existing && !f.full_name && !f.emails && !f.phone && !f.company && !f.title && !f.notes && (
+        <ImportSuggestions key={user.id} userId={user.id} email={user.email} contacts={existing}
+          choose={(full_name, emails) => setF(prev => ({ ...prev, full_name, emails }))} />
+      )}
       {error && <div className="alert error" role="alert">{error}</div>}
       <div className="field-row">
         <label className="field"><span>Full name</span><input required value={f.full_name} onChange={set('full_name')} autoFocus={!contact} /></label>
